@@ -69,12 +69,18 @@ router.get('/stats', async (req, res) => {
       RequestLog.aggregate([
         { $match: match },
         {
+          $addFields: {
+            cleanPath: {
+              $arrayElemAt: [{ $split: ['$path', '?'] }, 0],
+            },
+          },
+        },
+        {
           $group: {
-            _id: '$origin',
-            totalRequests: { $sum: 1 },
+            _id: { origin: '$origin', cleanPath: '$cleanPath' },
+            pathCount: { $sum: 1 },
             domainsHit: { $addToSet: '$domain' },
             ips: { $addToSet: '$clientIp' },
-            pathsHit: { $addToSet: '$path' },
             bypassCount: { $sum: { $cond: ['$isBypassAttempt', 1, 0] } },
             blockedCount: { $sum: { $cond: [{ $eq: ['$responseType', 'blocked'] }, 1, 0] } },
             errorCount: { $sum: { $cond: [{ $gte: ['$statusCode', 400] }, 1, 0] } },
@@ -83,6 +89,29 @@ router.get('/stats', async (req, res) => {
             firstSeen: { $min: '$timestamp' },
             lastStatusCode: { $last: '$statusCode' },
             lastResponseSummary: { $last: '$responseSummary' },
+          },
+        },
+        { $sort: { pathCount: -1 } },
+        {
+          $group: {
+            _id: '$_id.origin',
+            totalRequests: { $sum: '$pathCount' },
+            endpoints: {
+              $push: {
+                path: '$_id.cleanPath',
+                count: '$pathCount',
+              },
+            },
+            domainsHitSets: { $push: '$domainsHit' },
+            ipsSets: { $push: '$ips' },
+            bypassCount: { $sum: '$bypassCount' },
+            blockedCount: { $sum: '$blockedCount' },
+            errorCount: { $sum: '$errorCount' },
+            customNewsCount: { $sum: '$customNewsCount' },
+            lastSeen: { $max: '$lastSeen' },
+            firstSeen: { $min: '$firstSeen' },
+            lastStatusCode: { $first: '$lastStatusCode' },
+            lastResponseSummary: { $first: '$lastResponseSummary' },
           },
         },
         { $sort: { totalRequests: -1, _id: 1 } },
@@ -119,13 +148,16 @@ router.get('/stats', async (req, res) => {
 
     const origins = originAgg.map((o) => {
       const rule = ruleMap.get(o._id) || null;
+      const domainsHit = Array.from(new Set((o.domainsHitSets || []).flat()));
+      const ips = Array.from(new Set((o.ipsSets || []).flat()));
+      const endpoints = (o.endpoints || []).slice(0, 8);
       return {
         origin: o._id,
         totalRequests: o.totalRequests,
-        domainsHit: o.domainsHit,
-        ips: o.ips,
-        pathsCount: o.pathsHit.length,
-        pathsSample: o.pathsHit.slice(0, 5),
+        domainsHit,
+        ips,
+        pathsCount: (o.endpoints || []).length,
+        endpoints,
         bypassCount: o.bypassCount,
         blockedCount: o.blockedCount,
         errorCount: o.errorCount,

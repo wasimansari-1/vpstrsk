@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -7,6 +7,8 @@ import {
   Clock,
   Globe,
   Newspaper,
+  Pause,
+  Play,
   RefreshCw,
   Search,
   Server,
@@ -102,7 +104,10 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [liveConnected, setLiveConnected] = useState(false);
+  const [autoRefresh, setAutoRefresh] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
+  const inFlightRef = useRef(false);
+  const pendingTimerRef = useRef(null);
 
   // Filters
   const [originFilter, setOriginFilter] = useState('');
@@ -113,9 +118,11 @@ export default function App() {
   // Custom News Modal
   const [newsModalTarget, setNewsModalTarget] = useState(null);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (silent = false) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    if (!silent) setLoading(true);
     try {
-      setErrorMsg('');
       const [statsRes, logsRes, domainsRes] = await Promise.all([
         api.getStats(range),
         api.getLogs({
@@ -130,30 +137,46 @@ export default function App() {
       setStats(statsRes);
       setLogsData(logsRes);
       setAllowedDomains(domainsRes.domains || []);
+      setErrorMsg('');
     } catch (err) {
-      setErrorMsg(err.message || 'Failed to connect to KM2 Tracker API');
+      if (!silent) {
+        setErrorMsg(err.message || 'Failed to connect to KM2 Tracker API');
+      }
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
     }
   }, [range, originFilter, domainFilter, bypassOnly, searchQuery]);
 
   useEffect(() => {
-    loadAll();
+    loadAll(false);
   }, [loadAll]);
 
-  // Live SSE updates (event-driven, no random count fluctuation)
+  // Throttled Live SSE updates (max once every 3s, never overlaps or fluctuates)
   useEffect(() => {
     const es = new EventSource('/api/stream');
     es.onopen = () => setLiveConnected(true);
     es.onerror = () => setLiveConnected(false);
-    es.addEventListener('request', () => {
-      loadAll();
-    });
-    es.addEventListener('rule', () => {
-      loadAll();
-    });
-    return () => es.close();
-  }, [loadAll]);
+
+    const scheduleRefresh = () => {
+      if (!autoRefresh) return;
+      if (pendingTimerRef.current) return;
+      pendingTimerRef.current = setTimeout(() => {
+        pendingTimerRef.current = null;
+        loadAll(true);
+      }, 3000);
+    };
+
+    es.addEventListener('request', scheduleRefresh);
+    es.addEventListener('rule', () => loadAll(true));
+    return () => {
+      es.close();
+      if (pendingTimerRef.current) {
+        clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+    };
+  }, [loadAll, autoRefresh]);
 
   const handleRuleAction = async (payload) => {
     setSaving(true);
@@ -188,7 +211,7 @@ export default function App() {
     <div className="min-h-screen bg-white text-slate-900">
       {/* Top Bar */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-800">
               <Server className="h-5 w-5" />
@@ -248,7 +271,20 @@ export default function App() {
 
             <button
               type="button"
-              onClick={loadAll}
+              onClick={() => setAutoRefresh((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                autoRefresh
+                  ? 'border-yellow-200 bg-yellow-50 text-yellow-900 hover:bg-yellow-100'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {autoRefresh ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              {autoRefresh ? 'Pause Live' : 'Resume Live'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => loadAll(false)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -258,7 +294,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+      <main className="mx-auto max-w-[1440px] space-y-6 px-4 py-6 sm:px-6">
         {errorMsg && (
           <div className="flex items-center gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-900">
             <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -405,55 +441,67 @@ export default function App() {
 
                       return (
                         <tr key={item.origin} className="hover:bg-slate-50/70">
-                          <td className="px-4 py-3.5 align-top">
+                          <td className="max-w-[220px] px-4 py-3.5 align-top">
                             <button
                               type="button"
                               onClick={() => inspectOriginLogs(item.origin)}
-                              className="font-mono text-xs font-semibold text-slate-900 underline decoration-slate-300 underline-offset-2 hover:decoration-slate-700"
+                              className="break-all text-left font-mono text-xs font-semibold text-slate-900 underline decoration-slate-300 underline-offset-2 hover:decoration-slate-700"
                             >
                               {item.origin}
                             </button>
                             <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500">
-                              <Clock className="h-3 w-3" />
-                              <span>Last: {formatTime(item.lastSeen)}</span>
+                              <Clock className="h-3 w-3 shrink-0" />
+                              <span>{formatTime(item.lastSeen)}</span>
                             </div>
                             {item.ips?.length > 0 && (
-                              <div className="mt-0.5 font-mono text-[11px] text-slate-400">
+                              <div className="mt-0.5 break-all font-mono text-[11px] text-slate-400">
                                 IP: {item.ips.slice(0, 2).join(', ')}
                               </div>
                             )}
                           </td>
 
-                          <td className="px-4 py-3.5 align-top">
+                          <td className="min-w-[260px] max-w-[360px] px-4 py-3.5 align-top">
                             <div className="flex flex-wrap gap-1">
                               {item.domainsHit.map((d) => (
                                 <span
                                   key={d}
-                                  className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-700"
+                                  className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-800"
                                 >
                                   {d}
                                 </span>
                               ))}
                             </div>
-                            <div className="mt-1 text-[11px] text-slate-500">
-                              APIs: {item.pathsSample.join(', ')}
+                            <div className="mt-2 space-y-1">
+                              {(item.endpoints || []).map((ep) => (
+                                <div
+                                  key={ep.path}
+                                  className="flex items-center justify-between gap-2 rounded border border-slate-100 bg-slate-50/80 px-2 py-0.5 text-[11px]"
+                                >
+                                  <span className="truncate font-mono text-slate-700" title={ep.path}>
+                                    {ep.path}
+                                  </span>
+                                  <span className="shrink-0 rounded bg-white px-1.5 py-0.2 font-mono font-semibold tabular-nums text-slate-900 border border-slate-200">
+                                    {ep.count.toLocaleString()}
+                                  </span>
+                                </div>
+                              ))}
                             </div>
                           </td>
 
-                          <td className="px-4 py-3.5 text-right align-top font-mono text-sm font-bold tabular-nums text-slate-900">
+                          <td className="whitespace-nowrap px-4 py-3.5 text-right align-top font-mono text-sm font-bold tabular-nums text-slate-900">
                             {item.totalRequests.toLocaleString()}
                           </td>
 
-                          <td className="px-4 py-3.5 text-right align-top">
-                            <div className="space-y-1">
+                          <td className="whitespace-nowrap px-4 py-3.5 text-right align-top">
+                            <div className="flex flex-col items-end gap-1">
                               {item.bypassCount > 0 && (
                                 <span className="inline-block rounded border border-yellow-200 bg-yellow-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-yellow-900">
-                                  {item.bypassCount} bypass
+                                  {item.bypassCount.toLocaleString()} bypass
                                 </span>
                               )}
                               {item.errorCount > 0 && (
-                                <span className="ml-1 inline-block rounded border border-rose-200 bg-rose-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-900">
-                                  {item.errorCount} err
+                                <span className="inline-block rounded border border-rose-200 bg-rose-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-900">
+                                  {item.errorCount.toLocaleString()} err
                                 </span>
                               )}
                               {item.bypassCount === 0 && item.errorCount === 0 && (
@@ -462,11 +510,11 @@ export default function App() {
                             </div>
                           </td>
 
-                          <td className="max-w-xs px-4 py-3.5 align-top">
-                            <div className="font-mono text-[11px] font-semibold text-slate-700">
+                          <td className="max-w-[230px] px-4 py-3.5 align-top">
+                            <div className="font-mono text-[11px] font-semibold text-slate-800">
                               HTTP {item.lastStatusCode}
                             </div>
-                            <div className="mt-0.5 truncate text-[11px] text-slate-500" title={item.lastResponseSummary}>
+                            <div className="mt-0.5 break-all text-[11px] text-slate-500" title={item.lastResponseSummary}>
                               {item.lastResponseSummary || '—'}
                             </div>
                             {newsActive && (
@@ -477,12 +525,12 @@ export default function App() {
                             )}
                           </td>
 
-                          <td className="px-4 py-3.5 align-top">
+                          <td className="whitespace-nowrap px-4 py-3.5 align-top">
                             <StatusBadge status={item.rule?.status || 'monitored'} />
                           </td>
 
-                          <td className="px-4 py-3.5 text-right align-top">
-                            <div className="inline-flex flex-wrap justify-end gap-1.5">
+                          <td className="whitespace-nowrap px-4 py-3.5 text-right align-top">
+                            <div className="flex flex-col items-end gap-1.5">
                               {isBlocked ? (
                                 <button
                                   type="button"
@@ -490,7 +538,7 @@ export default function App() {
                                   onClick={() =>
                                     handleRuleAction({ identifier: item.origin, action: 'unblock' })
                                   }
-                                  className="inline-flex items-center gap-1 rounded-lg border border-yellow-300 bg-yellow-50 px-2.5 py-1.5 text-xs font-semibold text-yellow-950 hover:bg-yellow-100"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-yellow-300 bg-yellow-50 px-2.5 py-1 text-xs font-semibold text-yellow-950 hover:bg-yellow-100"
                                 >
                                   <CheckCircle2 className="h-3.5 w-3.5" />
                                   Unblock
@@ -502,7 +550,7 @@ export default function App() {
                                   onClick={() =>
                                     handleRuleAction({ identifier: item.origin, action: 'block' })
                                   }
-                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-900 hover:bg-rose-100"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-900 hover:bg-rose-100"
                                 >
                                   <Ban className="h-3.5 w-3.5" />
                                   Block
@@ -512,7 +560,7 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => setNewsModalTarget(item)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-yellow-200 bg-yellow-50 px-2.5 py-1.5 text-xs font-semibold text-yellow-900 hover:bg-yellow-100"
+                                className="inline-flex items-center gap-1 rounded-lg border border-yellow-200 bg-yellow-50 px-2.5 py-1 text-xs font-semibold text-yellow-900 hover:bg-yellow-100"
                               >
                                 <Newspaper className="h-3.5 w-3.5" />
                                 {newsActive ? 'Edit News' : 'Custom News'}
@@ -525,7 +573,7 @@ export default function App() {
                                   onClick={() =>
                                     handleRuleAction({ identifier: item.origin, action: 'stop_news' })
                                   }
-                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-900 hover:bg-rose-100"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-900 hover:bg-rose-100"
                                 >
                                   <Square className="h-3.5 w-3.5" />
                                   Stop News
