@@ -1,14 +1,25 @@
 import fs from 'fs';
-import { recordLog, getAllowedHosts } from '../middleware/gatewayGuard.js';
+import RequestLog from '../models/RequestLog.js';
+import { getAllowedHosts } from '../middleware/gatewayGuard.js';
+import { trackerBus } from './eventBus.js';
 import { detectBypass, extractHostname, normalizeOrigin } from './normalize.js';
 
-// Matches standard Nginx combined log format:
-// 187.127.98.247 - - [28/Nov/2026:00:48:10 +0000] "GET /api/... HTTP/1.1" 200 167 "-" "axios/1.16.1"
 const COMBINED_REGEX =
   /^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) ([^"]+) \S+" (\d{3}) (\d+|-) "([^"]*)" "([^"]*)"/;
 
+let cachedAllowedHosts = [];
+let allowedHostsFetchedAt = 0;
+
+async function getCachedAllowedHosts() {
+  const now = Date.now();
+  if (now - allowedHostsFetchedAt > 10000) {
+    cachedAllowedHosts = await getAllowedHosts();
+    allowedHostsFetchedAt = now;
+  }
+  return cachedAllowedHosts;
+}
+
 function parseNginxDate(str) {
-  // 28/Nov/2026:00:48:10 +0000
   const m = str.match(/^(\d{2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}:\d{2}:\d{2}) ([+-]\d{4})$/);
   if (!m) return new Date();
   return new Date(`${m[1]} ${m[2]} ${m[3]} ${m[4]} GMT${m[5]}`);
@@ -20,9 +31,9 @@ function inferDomainFromPath(path) {
   return process.env.VPS_IP || '72.61.172.110';
 }
 
-async function processLine(line) {
+function parseLineToDoc(line, allowedHosts) {
   const trimmed = line.trim();
-  if (!trimmed) return;
+  if (!trimmed) return null;
 
   let entry = null;
 
@@ -42,12 +53,12 @@ async function processLine(line) {
         timestamp: j.time ? new Date(j.time) : new Date(),
       };
     } catch {
-      return;
+      return null;
     }
   } else {
     const m = trimmed.match(COMBINED_REGEX);
-    if (!m) return;
-    const [, ip, dateStr, method, path, statusStr, bytes, referer, ua] = m;
+    if (!m) return null;
+    const [, ip, dateStr, method, path, statusStr, , referer, ua] = m;
     entry = {
       domain: inferDomainFromPath(path),
       rawOrigin: '',
@@ -58,18 +69,20 @@ async function processLine(line) {
       statusCode: Number(statusStr),
       userAgent: ua === '-' ? '' : ua,
       latencyMs: 0,
-      bytes: bytes === '-' ? 0 : Number(bytes),
       timestamp: parseNginxDate(dateStr),
     };
   }
 
-  // Skip tracker's own dashboard polling if routed through Nginx
-  if (entry.path.startsWith('/api/stats') || entry.path.startsWith('/api/logs') || entry.path.startsWith('/api/stream')) {
-    return;
+  if (
+    entry.path.startsWith('/api/stats') ||
+    entry.path.startsWith('/api/logs') ||
+    entry.path.startsWith('/api/stream') ||
+    entry.path.startsWith('/api/allowed-domains')
+  ) {
+    return null;
   }
 
   const origin = normalizeOrigin(entry.rawOrigin, entry.referer);
-  const allowedHosts = await getAllowedHosts();
   const { isBypassAttempt, bypassReason } = detectBypass({
     origin,
     domain: entry.domain,
@@ -82,7 +95,7 @@ async function processLine(line) {
   else if (entry.statusCode >= 400) responseType = 'error';
   else if (isBypassAttempt) responseType = 'bypass_detected';
 
-  await recordLog({
+  return {
     vpsName: process.env.VPS_NAME || 'KM2',
     vpsIp: process.env.VPS_IP || '72.61.172.110',
     domain: entry.domain,
@@ -100,7 +113,7 @@ async function processLine(line) {
     bypassReason,
     latencyMs: entry.latencyMs,
     timestamp: entry.timestamp,
-  });
+  };
 }
 
 export function startNginxTailer() {
@@ -120,7 +133,7 @@ export function startNginxTailer() {
   });
 
   if (!logPath) {
-    console.log('Nginx tailer: no readable Nginx log file found (running in gateway/ingest mode only).');
+    console.log('Nginx tailer: no readable Nginx log file found.');
     return;
   }
 
@@ -132,8 +145,7 @@ export function startNginxTailer() {
   try {
     const stat = fs.statSync(logPath);
     currentInode = stat.ino;
-    // On startup, read up to last 32KB so recent live traffic appears immediately without flooding
-    fileOffset = Math.max(0, stat.size - 32768);
+    fileOffset = Math.max(0, stat.size - 65536);
   } catch {
     return;
   }
@@ -164,8 +176,16 @@ export function startNginxTailer() {
       const lines = text.split('\n');
       remainder = lines.pop() || '';
 
+      const allowedHosts = await getCachedAllowedHosts();
+      const docs = [];
       for (const line of lines) {
-        await processLine(line);
+        const doc = parseLineToDoc(line, allowedHosts);
+        if (doc) docs.push(doc);
+      }
+
+      if (docs.length > 0) {
+        await RequestLog.insertMany(docs, { ordered: false });
+        trackerBus.emit('request', docs[docs.length - 1]);
       }
     } catch (err) {
       console.error('Nginx tailer read error:', err.message);
