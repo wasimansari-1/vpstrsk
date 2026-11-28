@@ -11,6 +11,7 @@ import dashboardRoutes from './routes/dashboard.js';
 import rulesRoutes from './routes/rules.js';
 import ingestRoutes from './routes/ingest.js';
 import { gatewayGuard, recordLog } from './middleware/gatewayGuard.js';
+import { startNginxTailer } from './utils/nginxTailer.js';
 
 dotenv.config();
 
@@ -205,6 +206,7 @@ mongoose
   .connect(MONGO_URI)
   .then(() => {
     console.log(`MongoDB connected: ${MONGO_URI}`);
+    startNginxTailer();
     app.listen(PORT, () => {
       console.log(`KM2 VPS Tracker running on http://0.0.0.0:${PORT}`);
     });
